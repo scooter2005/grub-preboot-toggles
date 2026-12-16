@@ -1,0 +1,296 @@
+#!/bin/sh
+
+# Intended name: /etc/grub.d/11_preboot_toggles
+# Description: Hook script for grub-mkconfig that adds several toggled options at boot to enable/disable certain features. Designed for dracut.
+
+# Script beginning
+#true "grub-boot-toggles $0: START"
+
+
+
+# NOTE: some debian trixie configurations w/ BTRFS break when using overlayfs instead of overlay_root. 
+# If this is the case, comment out 'module_name="overlayfs"' and its corresponding 'extra_flags_live'
+# value. See:
+# https://bugs.debian.org/cgi-bin/bugreport.cgi?bug=1121043
+module_name="overlay-root"
+extra_flags_live="rootovl"
+# COMMENT OUT NEXT 2 LINES IF THE ABOVE NOTE APPLIES
+module_name="overlayfs"
+extra_flags_live="rd.live.overlay.overlayfs=1 rd.live.overlay.readonly=1"
+
+# Checks for dracut and the dracut module specified above. Will exit this script if either cannot be located.
+if dracut --version | grep -q "command not found"; then
+	printf '%s\n' "\
+grub-boot-toggles $0: ERROR: Dracut was not found. This script was designed specifically for dracut, but may function without it if modified. Exiting... " >&2
+	exit 0
+fi
+if ! dracut --list-modules | grep -q "${module_name}"; then
+	printf '%s\n' "\
+grub-boot-toggles $0: ERROR: Dracut was found, but the expected module name was not found. This prevents the 'preboot_toggles' hook for grub-mkconfig from working, but may be fixed by either commenting out lines as mentioned at 'NOTE_OVERLAY_ROOT' or installing the missing module '${module_name}'. Exiting..." >&2
+	exit 0
+fi
+
+# Default values for the boot toggles. Changing these will change the default boot behavior
+default_enable_live='n'
+default_enable_rf='y'
+default_enable_quiet='n'
+default_enable_ramwipe='n'
+
+# NOTE: These flags might not require dracut. Feel free to comment out the above dracut-related checks if you wish to test it yourself. The live-mode implementation is fairly dracut specific, however, so I suggest keeping that in mind if doing so.
+extra_flags_quiet="quiet"
+extra_flags_ramwipe="init_on_free=1 init_on_alloc=1"
+extra_flags_rf_blacklist=$(rf_blacklists="module_blacklist=rfkill" && rf_mods=`lsmod | grep rfkill | awk '{print $4}'` && for i in ${rf_mods//,/ }; do rf_blacklists="${rf_blacklists} module_blacklist=${i} $(lsmod | grep ^$i | awk '{print $4}' | sed 's/[^,]\+/module_blacklist=&/g' | sed 's/,/ /g')" ; done && echo "${rf_blacklists}" | sed 's/  / /g' | sed 's/ /\n/g' | sort -u | xargs)
+
+## style-ok: no-strict
+set -o errexit
+#set -o nounset
+set -o allexport
+
+GRUB_DISTRIBUTOR="Toggleable boot options"
+make_boot_entry='true'
+
+prefix="/usr"
+exec_prefix="/usr"
+datarootdir="/usr/share"
+. "$pkgdatadir/grub-mkconfig_lib"
+export TEXTDOMAIN=grub
+export TEXTDOMAINDIR="${datarootdir}/locale"
+BOOT_CLASS="--class gnu-linux --class gnu --class os"
+if ( [ "x${GRUB_DEVICE_UUID}" = "x" ] && [ "x${GRUB_DEVICE_PARTUUID}" = "x" ] ) \
+	|| ( [ "x${GRUB_DISABLE_LINUX_UUID}" = "xtrue" ] \
+	&& [ "x${GRUB_DISABLE_LINUX_PARTUUID}" = "xtrue" ] ) \
+	|| ( ! test -e "/dev/disk/by-uuid/${GRUB_DEVICE_UUID}" \
+	&& ! test -e "/dev/disk/by-partuuid/${GRUB_DEVICE_PARTUUID}" ) \
+|| ( test -e "${GRUB_DEVICE}" && uses_abstraction "${GRUB_DEVICE}" lvm ); then
+	LINUX_ROOT_DEVICE=${GRUB_DEVICE}
+elif [ "x${GRUB_DEVICE_UUID}" = "x" ] || [ "x${GRUB_DISABLE_LINUX_UUID}" = "xtrue" ]; then
+	LINUX_ROOT_DEVICE=PARTUUID=${GRUB_DEVICE_PARTUUID}
+else
+	LINUX_ROOT_DEVICE=UUID=${GRUB_DEVICE_UUID}
+fi
+case x"$GRUB_FS" in
+	xbtrfs)
+		rootsubvol="`make_system_path_relative_to_its_root /`"
+		rootsubvol="${rootsubvol#/}"
+		if [ "x${rootsubvol}" != x ]; then
+		    GRUB_CMDLINE_LINUX="rootflags=subvol=${rootsubvol} ${GRUB_CMDLINE_LINUX}"
+		fi;;
+	xzfs)
+		rpool=`${grub_probe} --device ${GRUB_DEVICE} --target=fs_label 2>/dev/null || zdb -l ${GRUB_DEVICE} | awk -F \' '/ name/ { print $2 }'`
+		bootfs="`make_system_path_relative_to_its_root / | sed -e "s,@$,,"`"
+		LINUX_ROOT_DEVICE="ZFS=${rpool}${bootfs%/}"
+	;;
+esac
+case ${GRUB_DEVICE} in
+  /dev/loop/*|/dev/loop[0-9])
+    GRUB_DEVICE=`losetup ${GRUB_DEVICE} | sed -e "s/^[^(]*(\([^)]\+\)).*/\1/"`
+  ;;
+esac
+machine=`uname -m`
+case "x$machine" in
+	xi?86 | xx86_64)
+		list=
+		for i in /boot/vmlinuz-* /vmlinuz-* /boot/kernel-* ; do
+			if grub_file_is_not_garbage "$i" ; then list="$list $i" ; fi
+		done ;;
+	*)
+		list=
+		for i in /boot/vmlinuz-* /boot/vmlinux-* /vmlinuz-* /vmlinux-* /boot/kernel-* ; do
+			if grub_file_is_not_garbage "$i" ; then list="$list $i" ; fi
+		done ;;
+esac
+case "$machine" in
+	i?86) GENKERNEL_ARCH="x86" ;;
+	mips|mips64) GENKERNEL_ARCH="mips" ;;
+	mipsel|mips64el) GENKERNEL_ARCH="mipsel" ;;
+	arm*) GENKERNEL_ARCH="arm" ;;
+	*) GENKERNEL_ARCH="$machine" ;;
+esac
+prepare_boot_cache=
+prepare_root_cache=
+boot_device_id=
+title_correction_code=
+# Extra indentation to add to menu entries in a submenu. We're not in a submenu
+# yet, so it's empty. In a submenu it will be equal to '\t' (one tab).
+submenu_indentation=""
+# Perform a reverse version sort on the entire list.
+# Temporarily replace the '.old' suffix by ' 1' and append ' 2' for all
+# other files to order the '.old' files after their non-old counterpart
+# in reverse-sorted order.
+reverse_sorted_list=$(echo $list | tr ' ' '\n' | sed -e 's/\.old$/ 1/; / 1$/! s/$/ 2/' | version_sort -r | sed -e 's/ 1$/.old/; s/ 2$//')
+if [ "x$GRUB_TOP_LEVEL" != x ]; then
+  reverse_sorted_list=$(grub_move_to_front "$GRUB_TOP_LEVEL" ${reverse_sorted_list})
+fi
+# Copied + modified from /etc/grub.d/10_linux
+for linux in ${reverse_sorted_list}; do
+	gettext_printf "Found linux image: %s\n" "$linux" >&2
+	basename=`basename $linux`
+	dirname=`dirname $linux`
+	rel_dirname=`make_system_path_relative_to_its_root $dirname`
+	version=`echo $basename | sed -e "s,^[^0-9]*-,,g"`
+	alt_version=`echo $version | sed -e "s,\.old$,,g"`
+	linux_root_device_thisversion="${LINUX_ROOT_DEVICE}"
+	initrd_early=
+	for i in ${GRUB_EARLY_INITRD_LINUX_STOCK} ${GRUB_EARLY_INITRD_LINUX_CUSTOM}; do
+		if test -e "${dirname}/${i}" ; then
+			initrd_early="${initrd_early} ${i}"
+		fi
+	done
+
+	initrd_real=
+	for i in "initrd.img-${version}" "initrd-${version}.img" \
+		"initrd-${alt_version}.img.old" "initrd-${version}.gz" \
+		"initrd-${alt_version}.gz.old" "initrd-${version}" \
+		"initramfs-${version}.img" "initramfs-${alt_version}.img.old" \
+		"initrd.img-${alt_version}" "initrd-${alt_version}.img" \
+		"initrd-${alt_version}" "initramfs-${alt_version}.img" \
+		"initramfs-genkernel-${version}" \
+		"initramfs-genkernel-${alt_version}" \
+		"initramfs-genkernel-${GENKERNEL_ARCH}-${version}" \
+		"initramfs-genkernel-${GENKERNEL_ARCH}-${alt_version}"; do
+		if test -e "${dirname}/${i}" ; then
+			initrd_real="${i}"
+			break
+		fi
+	done
+	initrd=
+	if test -n "${initrd_early}" || test -n "${initrd_real}"; then
+		initrd="${initrd_early} ${initrd_real}"
+		initrd_display=
+		for i in ${initrd}; do
+			initrd_display="${initrd_display} ${dirname}/${i}"
+		done
+		gettext_printf "Found initrd image: %s\n" "$(echo $initrd_display)" >&2
+	fi
+	config=
+	for i in "${dirname}/config-${version}" "${dirname}/config-${alt_version}" "/etc/kernels/kernel-config-${version}" ; do
+		if test -e "${i}" ; then
+			config="${i}"
+			break
+		fi
+	done
+	initramfs=
+	if test -n "${config}" ; then
+		initramfs=`grep CONFIG_INITRAMFS_SOURCE= "${config}" | cut -f2 -d= | tr -d \"`
+	fi
+	if test -z "${initramfs}" && test -z "${initrd_real}" ; then
+		# "UUID=" and "ZFS=" magic is parsed by initrd or initramfs.  Since there's
+		# no initrd or builtin initramfs, it can't work here.
+		if [ "x${GRUB_DEVICE_PARTUUID}" = "x" ] \
+		|| [ "x${GRUB_DISABLE_LINUX_PARTUUID}" = "xtrue" ]; then
+			linux_root_device_thisversion=${GRUB_DEVICE}
+		else
+			linux_root_device_thisversion=PARTUUID=${GRUB_DEVICE_PARTUUID}
+		fi
+	fi
+	if [ -z "$boot_device_id" ]; then
+		boot_device_id="$(grub_get_device_id "${GRUB_DEVICE}")"
+	fi
+	quoted="$(echo "$GRUB_ACTUAL_DEFAULT" | grub_quote)"
+	# toggle submenu beginning
+	echo "submenu 'Toggle boot options for GNU/Linux $(echo $basename | sed -e 's,^[^0-9]*-,,g')' --class settings {"
+	echo "	set flag_rf=\"${default_enable_rf}\""
+	echo "	set flag_ramwipe=\"${default_enable_ramwipe}\""
+	echo "	set flag_quiet=\"${default_enable_quiet}\""
+	echo "	set flag_live=\"${default_enable_live}\""
+	echo "	menuentry 'Boot with selected flags' --class template {"
+	echo "		set extra_flags=\"\""
+	# boot with flags entry
+	echo "		if [ \"\$flag_rf\" = \"n\" ]; then"
+	echo "			set extra_flags=\"\$extra_flags $extra_flags_rf_blacklist\""
+	echo "		fi"
+	echo "		if [ \"\$flag_ramwipe\" = \"y\" ]; then"
+	echo "			set extra_flags=\"\$extra_flags $extra_flags_ramwipe\""
+	echo "		fi"
+	echo "		if [ \"\$flag_quiet\" = \"y\" ]; then"
+	echo "			set extra_flags=\"\$extra_flags $extra_flags_quiet\""
+	echo "		fi"
+	echo "		if [ \"\$flag_live\" = \"y\" ]; then"
+	echo "			set extra_flags=\"\$extra_flags $extra_flags_live\""
+	echo "		fi"
+	if [ "x$GRUB_GFXPAYLOAD_LINUX" = x ]; then
+	      echo "		load_video"
+	      if grep -qx "CONFIG_FB_EFI=y" "${config}" 2> /dev/null \
+		  && grep -qx "CONFIG_VT_HW_CONSOLE_BINDING=y" "${config}" 2> /dev/null; then
+		  echo '		if [ "x$grub_platform" = xefi ]; then'
+		  echo "			set gfxpayload=keep"
+		  echo '		fi'
+	      fi
+	  else
+		if [ "x$GRUB_GFXPAYLOAD_LINUX" != xtext ]; then
+		  echo "		load_video"
+		fi
+		echo "		set gfxpayload=$GRUB_GFXPAYLOAD_LINUX"
+	fi
+	echo "		insmod gzio"
+	if [ x$dirname = x/ ]; then
+		if [ -z "${prepare_root_cache}" ]; then
+			prepare_root_cache="$(prepare_grub_to_access_device ${GRUB_DEVICE} | grub_add_tab | grub_add_tab)"
+		fi
+		printf '%s\n' "${prepare_root_cache}"
+	else
+		if [ -z "${prepare_boot_cache}" ]; then
+			prepare_boot_cache="$(prepare_grub_to_access_device ${GRUB_DEVICE_BOOT} | grub_add_tab | grub_add_tab)"
+		fi
+		printf '%s\n' "${prepare_boot_cache}"
+	fi
+	message="$(gettext_printf "Loading Linux %s ..." ${version})"
+	echo "		echo    '$(echo "$message" | grub_quote)'"
+	echo "		linux   ${rel_dirname}/${basename} root=${linux_root_device_thisversion} ro ${GRUB_CMDLINE_LINUX} ${GRUB_CMDLINE_LINUX_DEFAULT} \$extra_flags"
+	if test -n "${initrd}" ; then
+		# TRANSLATORS: ramdisk isn't identifier. Should be translated.
+		message="$(gettext_printf "Loading initial ramdisk ...")"
+		initrd_path=
+		for i in ${initrd}; do
+			initrd_path="${initrd_path} ${rel_dirname}/${i}"
+		done
+		echo "		echo    '$(echo "$message" | grub_quote)'"
+		echo "		initrd  $(echo $initrd_path)"
+	fi
+	echo "	}"
+
+	echo "	menuentry 'Toggle RF | Default \"${default_enable_rf}\"' --class change {"
+	echo "		if [ \"\$flag_rf\" = \"n\" ]; then"
+	echo "			set flag_rf=\"y\""
+	echo "			echo \"Kernel RF modules not blacklisted (bluetooth, wireless, etc.)\""
+	echo "		else"
+	echo "			set flag_rf=\"n\""
+	echo "			echo \"Kernel RF modules blacklisted (bluetooth, wireless, etc.)\""
+	echo "		fi"
+	echo "	}"
+	
+	echo "	menuentry 'Toggle ramwipe | Default \"${default_enable_ramwipe}\"' --class change {"
+	echo "		if [ \"\$flag_ramwipe\" = \"n\" ]; then"
+	echo "			set flag_ramwipe=\"y\""
+	echo "			echo \"Ramwipe enabled (kernel hardening to initialize memory on free/alloc with zeroes)\""
+	echo "		else"
+	echo "			set flag_ramwipe=\"n\""
+	echo "			echo \"Ramwipe disabled (kernel hardening to initialize memory on free/alloc with zeroes)\""
+	echo "		fi"
+	echo "	}"
+
+	echo "	menuentry 'Toggle quiet boot | Default \"${default_enable_quiet}\"' --class change {"
+	echo "		if [ \"\$flag_quiet\" = \"n\" ]; then"
+	echo "			set flag_quiet=\"y\""
+	echo "			echo \"Quiet mode enabled ('quiet' flag passed to kernel)\""
+	echo "		else"
+	echo "			set flag_quiet=\"n\""
+	echo "			echo \"Quiet flag enabled ('quiet' passed to kernel)\""
+	echo "		fi"
+	echo "	}"
+
+	echo "	menuentry 'Toggle live mode | Default \"${default_enable_live}\"' --class change {"
+	echo "		if [ \"\$flag_live\" = \"n\" ]; then"
+	echo "			set flag_live=\"y\""
+	echo "			echo \"Live mode enabled (root FS cloned as read only, then the clone mounted as a writeable ram overlay)\""
+	echo "		else"
+	echo "			set flag_live=\"n\""
+	echo "			echo \"Live mode enabled (root FS cloned as read only, then the clone mounted as a writeable ram overlay)\""
+	echo "		fi"
+	echo "	}"
+
+	echo "}"
+done
+# Script end
+#true "grub-boot-toggles $0: END"
+
